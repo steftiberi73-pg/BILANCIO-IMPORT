@@ -7896,6 +7896,7 @@ const ODOO_SECTION_OPTIONS = [
 
 let odooLoadedAccounts = [];
 let odooRowSelections = {}; // account_id -> sectionId scelto dall'utente
+let odooRowGroups = {};     // account_id -> gruppo di "Spese raggruppate" scelto ('' = riga diretta)
 // Intervallo di mesi (indice 0-11) effettivamente caricato dall'ultima chiamata al bridge:
 // di default tutto l'anno, oppure ristretto se è stato usato il filtro "Da data"/"A data".
 // Serve per NON toccare in fase di import i mesi fuori da questo intervallo (che restano 0
@@ -7909,6 +7910,19 @@ function odooGetSavedRule(code){
   if(!code) return null;
   if(!store.odooImportRules) store.odooImportRules = {};
   return store.odooImportRules[code] || null;
+}
+
+// Gruppo di "Spese raggruppate" proposto per l'azienda corrente: quello salvato nella regola del
+// conto, oppure (se il conto è già stato spostato a mano) quello in cui si trova adesso.
+function odooDefaultGroup(acc){
+  const rule = odooGetSavedRule(acc.code);
+  if(rule && rule.gruppi && rule.gruppi[data.id]) return rule.gruppi[data.id];
+  const existing = findAccountByOdooCodeOrName(odooDefaultSection(acc.internal_group, acc.code), acc.name, acc.code);
+  if(existing){
+    const mv = data.speseRaggruppate.find(sp=> sp.accountId === existing.id && sp.manualMove);
+    if(mv) return mv.voce || '';
+  }
+  return '';
 }
 
 function odooDefaultSection(internalGroup, code){
@@ -7960,8 +7974,17 @@ function odooRenderAccountsTable(accounts){
   const tbody = document.getElementById('odooAccountsBody');
   tbody.innerHTML = '';
   odooRowSelections = {};
+  odooRowGroups = {};
+  // elenco dei gruppi già esistenti nell'azienda, proposti come suggerimenti
+  let dl = document.getElementById('odooGruppiList');
+  if(!dl){ dl = document.createElement('datalist'); dl.id = 'odooGruppiList'; document.body.appendChild(dl); }
+  dl.innerHTML = '';
+  Array.from(new Set(data.speseRaggruppate.map(sp=> (sp.voce||'').trim()).filter(Boolean))).sort((a,b)=> a.localeCompare(b,'it')).forEach(v=>{
+    const o = document.createElement('option'); o.value = v; dl.appendChild(o);
+  });
   accounts.forEach(acc=>{
     odooRowSelections[acc.account_id] = odooDefaultSection(acc.internal_group, acc.code);
+    odooRowGroups[acc.account_id] = odooDefaultGroup(acc);
 
     const tr = document.createElement('tr');
     tr.style.borderTop = '1px solid var(--border)';
@@ -8016,6 +8039,27 @@ function odooRenderAccountsTable(accounts){
       btnGroup.appendChild(b);
     });
     tdSel.appendChild(btnGroup);
+
+    // gruppo di "Spese raggruppate" (facoltativo): se indicato, i valori finiscono lì e non in una riga diretta
+    const grpWrap = document.createElement('div');
+    grpWrap.style.marginTop = '5px';
+    grpWrap.style.fontSize = '11.5px';
+    const grpLabel = document.createElement('span');
+    grpLabel.textContent = 'Metti in Spese raggruppate, gruppo: ';
+    grpLabel.style.color = 'var(--muted, #666)';
+    const grpInput = document.createElement('input');
+    grpInput.type = 'text';
+    grpInput.setAttribute('list', 'odooGruppiList');
+    grpInput.placeholder = '(nessuno: riga diretta)';
+    grpInput.value = odooRowGroups[acc.account_id] || '';
+    grpInput.style.fontSize = '12px';
+    grpInput.style.padding = '3px 6px';
+    grpInput.style.width = '190px';
+    grpInput.style.flex = 'none';
+    grpInput.addEventListener('input', ()=>{ odooRowGroups[acc.account_id] = grpInput.value.trim(); });
+    grpWrap.appendChild(grpLabel);
+    grpWrap.appendChild(grpInput);
+    tdSel.appendChild(grpWrap);
 
     tr.appendChild(tdSel);
 
@@ -8178,6 +8222,42 @@ function odooSetRowValues(sectionId, acc, months, range){
   }
 }
 
+// Importa i valori di un conto direttamente in "Spese raggruppate", sotto il gruppo indicato.
+// Sostituisce solo le voci dei mesi caricati (quelle create da un import/spostamento precedente);
+// i mesi fuori dal periodo caricato restano invariati. Se il conto ha una riga diretta, i suoi
+// valori dei mesi non caricati passano nel gruppo e la riga viene tolta (niente doppio conteggio).
+function odooSetGroupedValues(voce, acc, months, range){
+  const fromM = range ? range.fromMonth : 0;
+  const toM = range ? range.toMonth : MONTHS - 1;
+  const inRange = m=> m >= fromM && m <= toM;
+  // 1) riga diretta eventuale: i mesi fuori periodo vengono conservati come voci del gruppo
+  const keepOutside = {};
+  SECTION_IDS.forEach(sid=>{
+    const idx = data[sid].findIndex(r=> r.accountId === acc.id);
+    if(idx === -1) return;
+    data[sid][idx].values.forEach((v,m)=>{
+      if(!inRange(m) && Math.abs(v) > 0.0001) keepOutside[m] = (keepOutside[m]||0) + v;
+    });
+    data[sid].splice(idx, 1);
+  });
+  // 2) voci precedenti dello stesso conto: via quelle dei mesi caricati, le altre passano al nuovo gruppo
+  data.speseRaggruppate = data.speseRaggruppate.filter(sp=> !(sp.accountId === acc.id && sp.manualMove && inRange(sp.month)));
+  data.speseRaggruppate.forEach(sp=>{ if(sp.accountId === acc.id && sp.manualMove) sp.voce = voce; });
+  const present = new Set(data.speseRaggruppate.filter(sp=> sp.accountId === acc.id && sp.manualMove).map(sp=> sp.month));
+  Object.keys(keepOutside).forEach(k=>{
+    const m = parseInt(k);
+    if(present.has(m)) return;
+    data.speseRaggruppate.push({ id: makeId(), month: m, accountId: acc.id, voce: voce, amount: keepOutside[k], manualMove: true });
+  });
+  // 3) nuovi valori dei mesi caricati
+  for(let m=fromM; m<=toM; m++){
+    const val = months[m] || 0;
+    if(Math.abs(val) > 0.0001){
+      data.speseRaggruppate.push({ id: makeId(), month: m, accountId: acc.id, voce: voce, amount: val, manualMove: true });
+    }
+  }
+}
+
 // Sposta un conto dalla riga diretta di una sezione alle "Spese raggruppate", sotto la
 // "voce" indicata (es. "Spese personale" o "Altri costi"): i valori mensili non zero diventano
 // voci di spesa raggruppata e la riga diretta viene rimossa, per evitare che l'importo si
@@ -8231,16 +8311,24 @@ document.getElementById('odooImportConfirmBtn').addEventListener('click', ()=>{
     const accObj = odooResolveAccount(sectionId, acc.name, acc.code);
     // se il conto esisteva già in un'altra sezione, si usa quella (niente doppioni)
     const effSection = accObj.category;
-    odooSetRowValues(effSection, accObj, acc.months, odooLoadedRange);
+    const gruppo = (odooRowGroups[acc.account_id] || '').trim();
+    if(gruppo){
+      odooSetGroupedValues(gruppo, accObj, acc.months, odooLoadedRange);
+    } else {
+      odooSetRowValues(effSection, accObj, acc.months, odooLoadedRange);
+    }
     if(acc.code){
-      store.odooImportRules[acc.code] = { section: effSection };
+      const prev = store.odooImportRules[acc.code] || {};
+      const gruppi = Object.assign({}, prev.gruppi || {});
+      if(gruppo) gruppi[data.id] = gruppo; else delete gruppi[data.id];
+      store.odooImportRules[acc.code] = { section: effSection, gruppi: gruppi };
     }
     imported++;
   });
   saveData();
   render();
   odooCloseModal();
-  alert('Importazione da Odoo completata: ' + imported + ' conti aggiornati per "' + getCurrentCompany().name + '". La sezione scelta verrà riproposta automaticamente al prossimo import. Per raggruppare alcuni conti sotto "Spese personale" o "Altri costi", usa il nuovo strumento nella scheda "Spese raggruppate".');
+  alert('Importazione da Odoo completata: ' + imported + ' conti aggiornati per "' + getCurrentCompany().name + '". La sezione e il gruppo scelti verranno riproposti automaticamente al prossimo import.');
 });
 </script>
 
